@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#1f4d93">
+<title>Pikes</title>
+<style>
+:root{--dark:#16386b;--mid:#3b6fb6;--light:#c9dcf5;--bg:#eef3fa;--line:#9db9dd;--on:#2aa02a;--away:#e0a000;--busy:#d02020;--off:#9aa4ae}
+*{box-sizing:border-box}html,body{margin:0;height:100%;background:var(--bg);font:14px Tahoma,Verdana,system-ui,sans-serif;color:#111}
+header{background:linear-gradient(#4f86cf,#1f4d93);color:#fff;padding:10px 14px;display:flex;align-items:center;gap:10px;position:sticky;top:0;z-index:2}
+header h1{font-size:17px;margin:0;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+header button,header select{background:rgba(255,255,255,.18);color:#fff;border:1px solid rgba(255,255,255,.4);border-radius:4px;padding:5px 9px;font:inherit}
+header select option{color:#000}
+.logo{width:30px;height:28px;flex:none}
+main{padding:0 0 70px}.hidden{display:none!important}
+.grp{font-weight:bold;color:var(--dark);padding:10px 14px 4px;font-size:12px;text-transform:uppercase;letter-spacing:.04em}
+.row{display:flex;align-items:center;gap:10px;padding:10px 14px;background:#fff;border-bottom:1px solid #e1e9f4}
+.row:active{background:#dbe8f8}.dot{width:11px;height:11px;border-radius:50%;flex:none;box-shadow:inset 0 0 0 1px rgba(0,0,0,.35)}
+.nm{flex:1;min-width:0}.nm b{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.nm small{color:#6a7d95;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.badge{background:#c0302a;color:#fff;border-radius:10px;padding:1px 7px;font-size:12px}
+#msgs{padding:10px 12px 90px;overflow-y:auto}
+.m{margin:6px 0;max-width:85%;padding:7px 10px;border-radius:10px;background:#fff;border:1px solid #d5e0ef;word-wrap:break-word;white-space:pre-wrap}
+.m.out{margin-left:auto;background:#dbe8f8;border-color:#b5cde9}.m .t{display:block;font-size:10px;color:#8a99ab;margin-top:2px;text-align:right}
+.m.sys{background:none;border:none;color:#7a8794;font-style:italic;font-size:12px;text-align:center;max-width:none}
+#bar{position:fixed;left:0;right:0;bottom:0;display:flex;gap:6px;padding:8px;background:var(--light);border-top:1px solid var(--line);padding-bottom:max(8px,env(safe-area-inset-bottom))}
+#bar textarea{flex:1;resize:none;font:inherit;padding:8px;border:1px solid var(--line);border-radius:6px;height:40px}
+.btn{background:linear-gradient(#fdfdfd,#d9e4f2);border:1px solid var(--line);border-radius:6px;padding:0 14px;font:inherit;font-weight:bold;color:var(--dark)}
+#pair{padding:24px 18px;max-width:420px;margin:0 auto}#pair input{width:100%;font-size:22px;letter-spacing:.2em;text-transform:uppercase;padding:10px;border:1px solid var(--line);border-radius:6px;margin:10px 0}
+#status{font-size:12px;color:#6a7d95;padding:6px 14px}#typing{font-size:12px;color:#6a7d95;font-style:italic;padding:0 14px;height:16px}
+.call{margin:10px 12px;padding:10px;background:#24508f;color:#fff;border-radius:8px}
+</style></head><body>
+<header><svg class="logo" viewBox="0 0 46 40"><polygon points="0,30 16,4 24,16 30,9 44,30" fill="#2b5a9e" stroke="#0d2a55"/><polygon points="11,12 16,4 21,12 18,10 16,13 13,10" fill="#fff"/><polygon points="6,30 2,38 16,30" fill="#2b5a9e" stroke="#0d2a55"/></svg>
+<button id="back" class="hidden">‹</button><h1 id="title">Pikes</h1>
+<select id="st" class="hidden"><option value="online">Online</option><option value="away">Away</option><option value="busy">Busy</option><option value="invisible">Appear Offline</option></select>
+<button id="add" class="hidden">+</button></header>
+<div id="pair"><h2>Pair with your computer</h2><p>On your computer, open Pikes → ☰ → <b>Phone link</b>, and type the pairing code it shows.</p>
+<input id="code" maxlength="6" autocomplete="off" autocapitalize="characters"><button class="btn" style="height:42px;width:100%" id="go">Pair</button><p id="perr" style="color:#c0302a"></p></div>
+<main id="list" class="hidden"><div id="status"></div><div id="rows"></div></main>
+<main id="chat" class="hidden"><div id="callbox"></div><div id="msgs"></div><div id="typing"></div>
+<div id="bar"><button class="btn" id="nudge" title="Nudge">!</button><textarea id="ta" placeholder="Type a message" enterkeyhint="send"></textarea><button class="btn" id="send">Send</button></div></main>
+<script>
+'use strict';
+const $=s=>document.querySelector(s), esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const COL={online:'var(--on)',away:'var(--away)',busy:'var(--busy)',offline:'var(--off)'};
+const MARK={sending:' …',sent:' ✓',delivered:' ✓✓',mailed:' ✉',pending:' ⌛'};
+let code=localStorage.getItem('pikesCode')||'', state=null, cur=null, seq=0, unread={}, typingT=0;
+async function api(path,body){const r=await fetch('api/'+path,{method:body?'POST':'GET',headers:{'X-Pikes-Code':code,'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);return j}
+function show(v){for(const id of ['pair','list','chat'])$('#'+id).classList.toggle('hidden',id!==v);$('#back').classList.toggle('hidden',v!=='chat');$('#st').classList.toggle('hidden',v!=='list');$('#add').classList.toggle('hidden',v!=='list')}
+async function pair(){code=$('#code').value.trim().toUpperCase();try{await load();localStorage.setItem('pikesCode',code);show('list');listen()}catch(e){$('#perr').textContent=e.message}}
+async function load(){state=await api('state');seq=Math.max(seq,state.seq);drawList()}
+function drawList(){if(!state)return;$('#title').textContent=state.me.name;$('#st').value=state.me.status;
+ const on=state.rooms.filter(r=>r.state==='online').length;$('#status').textContent='Pike ID '+state.me.id+' · '+on+'/'+state.rooms.length+' Rooms';
+ let h='',g=null;for(const b of state.buddies){if(b.group!==g){g=b.group;h+=`<div class="grp">${esc(g)}</div>`}
+  h+=`<div class="row" data-id="${b.id}"><span class="dot" style="background:${COL[b.status]||COL.offline}"></span><span class="nm"><b>${esc(b.name)}</b><small>${esc(b.msg||b.status)}</small></span>${unread[b.id]?`<span class="badge">${unread[b.id]}</span>`:''}</div>`}
+ $('#rows').innerHTML=h||'<p style="padding:14px">No buddies yet. Tap + to add one.</p>';
+ for(const r of document.querySelectorAll('.row'))r.onclick=()=>openChat(r.dataset.id)}
+async function openChat(id){cur=id;unread[id]=0;show('chat');const j=await api('history?id='+encodeURIComponent(id));$('#title').textContent=j.name;$('#msgs').innerHTML='';j.entries.forEach(add);scroll();drawCall()}
+function add(e){const d=document.createElement('div');d.className='m '+e.dir;d.id='m'+e.mid;const t=new Date(e.ts*1000).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
+ d.innerHTML=(e.from&&e.dir==='in'?`<b>${esc(e.name||'')}</b> `:'')+esc(e.text)+(e.dir==='sys'?'':`<span class="t">${t}<span class="st">${e.dir==='out'?(MARK[e.state]||''):''}</span></span>`);$('#msgs').append(d)}
+const scroll=()=>window.scrollTo(0,document.body.scrollHeight);
+function drawCall(){const c=state&&state.call;const box=$('#callbox');if(!c||c.id!==cur||c.state==='ended'){box.innerHTML='';return}
+ box.innerHTML=`<div class="call">☎ ${c.state==='ringing'?'Incoming call':'Call '+c.state} — answer it on your computer.</div>`}
+async function send(){const t=$('#ta').value.trim();if(!t||!cur)return;$('#ta').value='';try{await api('send',{to:cur,text:t})}catch(e){$('#ta').value=t;alertish(e.message)}}
+function alertish(m){const d=document.createElement('div');d.className='m sys';d.textContent='⚠ '+m;$('#msgs').append(d);scroll()}
+async function listen(){for(;;){try{const j=await api('events?since='+seq+'&wait=20');seq=j.seq;let reload=false;
+  for(const e of j.events){if(e.kind==='msg'){if(e.id===cur&&!$('#chat').classList.contains('hidden')){if(!document.getElementById('m'+e.entry.mid)){add(e.entry);scroll()}$('#typing').textContent=''}else if(e.entry.dir==='in'){unread[e.id]=(unread[e.id]||0)+1;if(navigator.vibrate)navigator.vibrate(60)}}
+   else if(e.kind==='msg-state'){const el=document.querySelector('#m'+e.mid+' .st');if(el)el.textContent=MARK[e.state]||''}
+   else if(e.kind==='typing'&&e.id===cur){$('#typing').textContent='typing...';clearTimeout(typingT);typingT=setTimeout(()=>$('#typing').textContent='',4000)}
+   else if(e.kind==='nudge'){if(navigator.vibrate)navigator.vibrate([80,40,80,40,80]);reload=true}
+   else reload=true}
+  if(reload||j.events.some(e=>e.kind==='msg'))await load();drawCall()}catch(e){$('#status').textContent='⚠ '+e.message;await new Promise(r=>setTimeout(r,3000))}}}
+$('#go').onclick=pair;$('#code').onkeydown=e=>{if(e.key==='Enter')pair()};$('#send').onclick=send;
+$('#ta').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}};
+$('#back').onclick=()=>{cur=null;show('list');load()};$('#st').onchange=()=>api('status',{status:$('#st').value});
+$('#nudge').onclick=async()=>{const j=await api('nudge',{to:cur});if(!j.ok)alertish('They need to be online to get a nudge.')};
+$('#add').onclick=async()=>{const w=prompt('Their Pike ID, or an address:');if(!w)return;try{await api('add',{who:w,alias:''});load()}catch(e){alert(e.message)}};
+if(code){load().then(()=>{show('list');listen()}).catch(()=>show('pair'))}else show('pair');
+</script></body></html>

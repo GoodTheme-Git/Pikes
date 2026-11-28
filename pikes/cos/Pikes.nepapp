@@ -1,0 +1,1119 @@
+"""Pikes for COS Aurora and COS Neptune: peer-to-peer calls and texts, on the
+CEAP engine. Buddies in the Directory tree, the conversation in the Exploring
+Space, the buddy's Overview and Metadata on the right, and the call bar
+docked along the bottom where Code.Exe.Explore goes.
+
+The Pikes node keeps running after you close the window (like a tray
+messenger), so you stay online and new messages pop up as balloons.
+Your identity, buddies and history live in home/.neptune/pikes/.
+"""
+import importlib
+import os
+import queue
+import re
+import socket
+import sys
+import threading
+import time
+import types
+
+NEPAPP = {
+    'name':        'Pikes',
+    'icon':        'pikes',
+    'version':     '1.0',
+    'author':      'Pikes',
+    'description': 'Peer-to-peer calls and texts with no central server. Find people on your network, '
+                   'your tailnet, or through a Pikes Room anyone can host.',
+    'desktop':     True,
+}
+
+gfx, theme = neptune.gfx, neptune.theme
+Image, ImageDraw = neptune.Image, neptune.ImageDraw
+
+
+# -- find the Pikes engine: installed with the package, or a checkout ------------------
+def _find_engine():
+    here = os.path.dirname(os.path.abspath(__file__))
+    for d in (os.path.join(theme.STATE, 'packages', 'Pikes', 'files'), os.path.join(here, '..', 'Pikes'),
+              os.path.expanduser('~/pikes'), os.path.join(here, '..')):
+        if os.path.isfile(os.path.join(d, 'pikes', 'node.py')):
+            return os.path.abspath(d)
+    return None
+
+
+_ENGINE = _find_engine()
+if _ENGINE and _ENGINE not in sys.path:
+    sys.path.insert(0, _ENGINE)
+
+try:
+    from nep.apps.ceapframe import CeapFrame as _Base, TOOL_H
+except Exception:                       # an older COS without the CEAP frame
+    _Base, TOOL_H = neptune.App, 40
+
+
+# -- the Pikes icon, drawn the COS way --------------------------------------------------
+def _draw_icon(n):
+    S = 4
+    m = n * S
+    u = m / 64.0
+    img = Image.new('RGBA', (m, m), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((4 * u, 6 * u, 60 * u, 48 * u), radius=10 * u, fill=(40, 110, 200, 255), outline=(12, 40, 90, 255),
+                        width=int(2 * u))
+    d.polygon([(14 * u, 46 * u), (10 * u, 60 * u), (26 * u, 47 * u)], fill=(40, 110, 200, 255), outline=(12, 40, 90, 255))
+    d.rounded_rectangle((6 * u, 8 * u, 58 * u, 26 * u), radius=9 * u, fill=(120, 190, 250, 120))
+    d.polygon([(10 * u, 42 * u), (26 * u, 16 * u), (34 * u, 28 * u), (40 * u, 21 * u), (54 * u, 42 * u)],
+              fill=(255, 255, 255, 240))
+    d.polygon([(22 * u, 23 * u), (26 * u, 16 * u), (30 * u, 22 * u)], fill=(200, 230, 255, 255))
+    return img.resize((n, n), Image.LANCZOS)
+
+
+try:
+    from nep import icons as _icons
+    if 'pikes' not in _icons._DRAW:
+        _icons._DRAW['pikes'] = _draw_icon
+        _icons.get.cache_clear()
+except Exception:
+    pass
+
+
+# -- one node for the whole COS session, surviving app reloads --------------------------
+_S = sys.modules.get('pikes_cos_state')
+if _S is None:
+    _S = types.ModuleType('pikes_cos_state')
+    _S.node = None
+    _S.error = ''
+    _S.shell = None
+    _S.q = queue.Queue()
+    _S.windows = set()
+    _S.hosted = None
+    _S.gateway = None
+    sys.modules['pikes_cos_state'] = _S
+
+
+def _on_event(kind, ev):
+    _S.q.put((kind, ev))
+    if _S.windows:
+        return
+    sh = _S.shell
+    n = _S.node
+    if sh is None or n is None:
+        return
+    try:
+        if kind == 'msg' and ev['entry']['dir'] == 'in':
+            sh.notify('Pikes: %s' % n.display_name(ev['id']), ev['entry']['text'][:120], 'info', 8)
+        elif kind == 'call' and ev['state'] == 'ringing':
+            sh.notify('Pikes', '%s is calling you! Open Pikes to answer.' % n.display_name(ev['id']), 'info', 20)
+        elif kind == 'nudge':
+            sh.notify('Pikes', '%s sent you a nudge!' % n.display_name(ev['id']), 'info', 6)
+    except Exception:
+        pass
+
+
+def _disk_version():
+    try:
+        with open(os.path.join(_ENGINE, 'pikes', '__init__.py'), encoding='utf-8') as f:
+            m = re.search(r"__version__ = '([^']+)'", f.read())
+        return m and m.group(1)
+    except (OSError, TypeError):
+        return None
+
+
+def _fresh_engine():
+    """Pikes keeps running after its window closes. If a newer Pikes.cip was
+    installed meanwhile, the old engine is still loaded: stop it and let the
+    new one load, instead of mixing new app code with an old engine."""
+    old = sys.modules.get('pikes')
+    want = _disk_version()
+    if old is None or not want or getattr(old, '__version__', None) == want:
+        return
+    n = _S.node
+    for thing in (_S.gateway, _S.hosted, n):
+        try:
+            if thing is not None:
+                thing.stop()
+        except Exception:
+            pass
+    for sock in (getattr(n, 'server', None), getattr(n, 'udp', None)):
+        try:                          # older engines left accept() holding the port
+            sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+    _S.node = _S.gateway = _S.hosted = None
+    for name in list(sys.modules):
+        if name == 'pikes' or name.startswith('pikes.'):
+            del sys.modules[name]
+    importlib.invalidate_caches()
+
+
+def _node(shell):
+    _S.shell = shell
+    _fresh_engine()
+    if _S.node is not None:
+        return _S.node
+    if not _ENGINE:
+        _S.error = 'The Pikes engine is missing. Reinstall Pikes.cip.'
+        return None
+    try:
+        from pikes.node import Node
+        prof = os.path.join(theme.STATE, 'pikes')
+        os.environ.setdefault('PIKES_HOME', prof)
+        name = os.environ.get('USER') or 'Pikester'
+        n = Node(prof)
+        if not os.path.exists(n.cfg_path):
+            n.cfg['name'] = name
+            n.save_cfg()
+        n.listen(_on_event)
+        n.start()
+        _S.node = n
+        _S.error = ''
+        import atexit
+        atexit.register(n.stop)
+    except Exception as e:
+        _S.error = 'Pikes could not start: %s' % e
+        return None
+    return _S.node
+
+
+def is_group(key):
+    return isinstance(key, str) and key.startswith('G-') and len(key) == 18
+
+
+DOT = {'online': (40, 170, 50), 'away': (230, 170, 20), 'busy': (210, 40, 40), 'offline': (160, 168, 176),
+       'invisible': (160, 168, 176)}
+STATUS_LABEL = {'online': 'Online', 'away': 'Away', 'busy': 'Busy', 'invisible': 'Appear Offline', 'offline': 'Offline'}
+MARK = {'sending': ' …', 'sent': ' ✓', 'delivered': ' ✓✓', 'mailed': ' ✉', 'pending': ' ⌛'}
+VIA = {'direct': 'Connected directly', 'room': 'Through a Pikes Room', 'lan': 'On your network',
+       'tailnet': 'On your tailnet', '': ''}
+SPACE_BG = (255, 255, 255)
+
+
+def _wrap_lines(text, width, size=12, bold=False):
+    fnt = gfx.font(size, bold)
+    out = []
+    for para in str(text).split('\n'):
+        line = ''
+        for word in para.split(' '):
+            t = (line + ' ' + word) if line else word
+            if gfx.text_width(fnt, t) <= width or not line:
+                while gfx.text_width(fnt, t) > width and len(t) > 1:      # one very long word
+                    k = len(t)
+                    while k > 1 and gfx.text_width(fnt, t[:k]) > width:
+                        k -= 1
+                    out.append(t[:k])
+                    t = t[k:]
+                line = t
+            else:
+                out.append(line)
+                line = word
+        out.append(line)
+    return out
+
+
+class App(_Base):
+    title = 'Pikes'
+    icon = 'pikes'
+    size = (940, 610)
+    min_size = (720, 440)
+    tree_w, side_w = 220, 240
+
+    def __init__(self, shell, **kw):
+        super().__init__(shell, **kw)
+        self.n = _node(shell)
+        self._draw_errs = set()
+        _S.windows.add(self)
+        self.cur = None                 # a Pike ID, ('chan', room, ch), or None for Pikes Home
+        self.back_stack = []
+        self.search = {'text': '', 'cur': 0}
+        self.addr = {'text': '', 'cur': 0}
+        self.entry = {'text': '', 'cur': 0}
+        self.add_box = {'text': '', 'cur': 0}
+        self.room_box = {'text': '', 'cur': 0}
+        self.room_pw = {'text': '', 'cur': 0}
+        self.msg_box = {'text': self.n.cfg.get('msg', '') if self.n else '', 'cur': 0}
+        self.name_box = {'text': self.n.name if self.n else '', 'cur': 0}
+        self.chan_box = {'text': '#general', 'cur': 0}
+        self.scroll = 0                 # pixels up from the bottom of the conversation
+        self.tree_scroll = 0
+        self.typing_t = {}
+        self.sent_typing = 0
+        self.unread = {}
+        self.note = ''
+        self.note_t = 0
+        self.ring_t = 0
+        self.call_bar_h = 0
+        self.max_scroll = 0
+        self.renaming = None
+
+    # -- geometry: the call bar lives where Code.Exe.Explore docks --------------------------
+    @property
+    def bottom_h(self):
+        if not self.n:
+            return 0
+        if self.n.active_call():
+            return 64
+        return 64 if any(getattr(x, '_shown_end', 0) > time.time() for x in list(self.n.calls.values())) else 0
+
+    def geometry(self):
+        if _Base is neptune.App:
+            w, h = self.client_size
+            b = h - self.bottom_h
+            return {'tree': (0, TOOL_H, self.tree_w, b), 'space': (self.tree_w, TOOL_H, w - self.side_w, b),
+                    'side': (w - self.side_w, TOOL_H, w, b), 'bottom': (0, b, w, h)}
+        return super().geometry()
+
+    # -- events ------------------------------------------------------------------------------
+    def on_tick(self, now):
+        dirty = False
+        while True:
+            try:
+                kind, ev = _S.q.get_nowait()
+            except queue.Empty:
+                break
+            dirty = True
+            if kind == 'msg' and ev['entry']['dir'] == 'in':
+                if ev['id'] != self.cur:
+                    self.unread[ev['id']] = self.unread.get(ev['id'], 0) + 1
+                self._sound('notify')
+                self.typing_t.pop(ev['id'], None)
+            elif kind == 'typing':
+                self.typing_t[ev['id']] = now
+            elif kind == 'nudge':
+                self.shell.notify('Pikes', '%s sent you a nudge!' % self.n.display_name(ev['id']), 'info', 4)
+                self._shake()
+            elif kind == 'call':
+                if ev['state'] == 'ringing':
+                    self.go(ev['id'])
+                if ev['state'] == 'ended':
+                    c = getattr(self.n, 'gcalls', {}).get(ev['cid']) or self.n.calls.get(ev['cid'])
+                    if c:
+                        c._shown_end = time.time() + 3
+        c = self.n.active_call() if self.n else None
+        if c and c.state == 'ringing' and now - self.ring_t > 3:
+            self.ring_t = now
+            self._sound('notify')
+        if c and c.state == 'active':
+            dirty = True
+        if any(getattr(x, '_shown_end', 0) > time.time() for x in (self._all_calls() if self.n else [])):
+            dirty = True
+        return dirty
+
+    def _all_calls(self):
+        return [c for c in self.n.calls.values() if not getattr(c, 'gc', None)] + \
+            list(getattr(self.n, 'gcalls', {}).values())
+
+    def _sound(self, name):
+        try:
+            self.shell.sound(name)
+        except Exception:
+            pass
+
+    def _shake(self):
+        w = self.win
+        if w is None:
+            return
+        try:
+            x0, y0 = w.rect[0], w.rect[1]
+            for i, dx in enumerate((10, -10, 8, -8, 5, -5, 0)):
+                threading.Timer(i * 0.04, self._move, (w, x0 + dx, y0)).start()
+        except Exception:
+            pass
+
+    def _move(self, w, x, y):
+        try:
+            ww, hh = w.rect[2] - w.rect[0], w.rect[3] - w.rect[1]
+            w.rect = (x, y, x + ww, y + hh)
+            self.shell.dirty = True
+            w.frame_dirty = True
+        except Exception:
+            pass
+
+    def on_close(self):
+        _S.windows.discard(self)
+        return True
+
+    def flash(self, text):
+        self.note, self.note_t = text, time.time()
+        self.invalidate()
+
+    # -- navigation ------------------------------------------------------------------------------
+    def go(self, target, push=True):
+        if push and target != self.cur:
+            self.back_stack.append(self.cur)
+            del self.back_stack[:-30]
+        self.cur = target
+        self.scroll = 0
+        self.renaming = None
+        if isinstance(target, str):
+            self.unread.pop(target, None)
+            self.addr['text'] = 'pikes://' + target
+        elif isinstance(target, tuple):
+            self.addr['text'] = 'pikes://%s/%s' % (target[1], target[2])
+        else:
+            self.addr['text'] = 'pikes://home'
+        self.ui.focus = 'entry' if target else None
+        self.invalidate()
+
+    # -- drawing ----------------------------------------------------------------------------------
+    def draw(self, img, ui):
+        w, h = img.size
+        if not self.n:
+            ui.panel_gradient((0, 0, w, h))
+            ui.text((20, 20), 'Pikes', 18, bold=True, color=(0, 51, 153))
+            ui.wrap((20, 56), _S.error or 'Pikes is not available.', w - 40)
+            return
+        g = self.geometry()
+        if not self.addr['text']:
+            self.addr['text'] = 'pikes://home'
+        navs = [('back', '‹', bool(self.back_stack)), ('home', '⌂', self.cur is not None)]
+        if hasattr(self, 'draw_toolbar'):
+            self.draw_toolbar(img, ui, w, navs, self.addr, self.search, 'Search buddies')
+        parts = [(self.draw_tree, 'tree'), (self.draw_space, 'space'), (self.draw_side, 'side')]
+        if self.bottom_h:
+            parts.append((self.draw_callbar, 'bottom'))
+        for fn, where in parts:
+            self._safe_draw(fn, img, ui, g[where])
+        if self.note and time.time() - self.note_t < 4:
+            x0, y0, x1, y1 = g['space']
+            tw = gfx.text_width(gfx.font(12), self.note) + 24
+            box = ((x0 + x1 - tw) // 2, y0 + 10, (x0 + x1 + tw) // 2, y0 + 36)
+            gfx.round_rect(img, box, 6, fill=(255, 250, 220, 245), outline=(200, 170, 80, 255))
+            ui.text(((box[0] + box[2]) // 2, (box[1] + box[3]) // 2), self.note, 12, anchor='mm', color=(80, 60, 10))
+        self.draw_focus(img)
+
+    def _safe_draw(self, fn, img, ui, box):
+        """One pane failing to draw shouldn't take Pikes (and your call) down with it."""
+        try:
+            fn(img, ui, box)
+        except Exception as e:
+            import traceback
+            key = '%s:%r' % (fn.__name__, e)
+            if key not in self._draw_errs:
+                self._draw_errs.add(key)
+                traceback.print_exc()
+                try:
+                    with open(os.path.join(theme.STATE, 'pikes', 'draw-errors.log'), 'a') as f:
+                        f.write('--- %s %s\n%s\n' % (time.strftime('%Y-%m-%d %H:%M:%S'), __import__('pikes').__version__,
+                                                    traceback.format_exc()))
+                except Exception:
+                    pass
+            x0, y0, x1, y1 = box
+            try:
+                ui.rect((x0, y0, max(x0 + 1, x1), max(y0 + 1, y1)), fill=(250, 240, 240))
+                ui.wrap((x0 + 10, y0 + 10), 'Pikes hit a drawing problem here (%s). It is logged in '
+                        'home/.neptune/pikes/draw-errors.log; everything else keeps working.' % e,
+                        max(40, x1 - x0 - 20), 10, color=(150, 40, 40))
+            except Exception:
+                pass
+
+    # Directory tree: me, then buddy groups ---------------------------------------------------------
+    def draw_tree(self, img, ui, box):
+        x0, y0, x1, y1 = box
+        if hasattr(self, 'tree_bg'):
+            self.tree_bg(img, ui, box, 'PIKES')
+        n = self.n
+        st = n.cfg.get('status', 'online')
+        y = y0 + 26
+        me = (x0 + 6, y, x1 - 6, y + 40)
+        hot = ui.listrow(me, 'me', selected=self.cur is None)
+        self._dot(ui, x0 + 22, y + 20, st, 7)
+        ui.text((x0 + 36, y + 12), n.name[:22], 12, bold=True, anchor='lm', color=(20, 40, 70))
+        ui.text((x0 + 36, y + 28), STATUS_LABEL[st] + ((' – ' + n.cfg.get('msg')) if n.cfg.get('msg') else ''), 10,
+                anchor='lm', color=theme.MUTED)
+        y += 48
+        q = self.search['text'].strip().lower()
+        rows = [r for r in n.buddy_rows() if not q or q in r['name'].lower() or q in r['id'].lower()]
+        rooms = [r for r in n.room_rows()]
+        items = []
+        group = None
+        for r in rows:
+            if r['group'] != group:
+                group = r['group']
+                items.append(('group', group))
+            items.append(('buddy', r))
+        if not rows:
+            items.append(('hint', 'No buddies yet. Add one on Pikes Home.'))
+        joined = [(rm, ch) for rm in n.rooms.values() for ch in sorted(rm.joined)]
+        if joined:
+            items.append(('group', 'Channels'))
+            for rm, ch in joined:
+                items.append(('chan', (rm, ch)))
+        list_top, list_bot = y, y1 - 40
+        rh = 24
+        total = sum(18 if k == 'group' else rh for k, _ in items)
+        self.tree_scroll = max(0, min(self.tree_scroll, max(0, total - (list_bot - list_top)) // 1))
+        yy = list_top - self.tree_scroll
+        for kind, it in items:
+            hgt = 18 if kind == 'group' else rh
+            if yy + hgt < list_top or yy > list_bot:
+                yy += hgt
+                continue
+            if kind == 'group':
+                ui.text((x0 + 10, yy + 9), it.upper(), 9, bold=True, anchor='lm', color=(70, 95, 130))
+            elif kind == 'hint':
+                ui.wrap((x0 + 12, yy + 4), it, x1 - x0 - 24, 10, color=theme.MUTED)
+            elif kind == 'buddy':
+                r = it
+                sel = self.cur == r['id']
+                ui.listrow((x0 + 6, yy, x1 - 6, yy + rh - 2), ('buddy', r['id']), selected=sel, data=r['id'])
+                self._dot(ui, x0 + 20, yy + rh // 2 - 1, r['status'], 5)
+                col = (20, 30, 40) if r['status'] != 'offline' else (130, 138, 146)
+                name = r['name'][:24]
+                ui.text((x0 + 32, yy + rh // 2 - 1), name, 12, anchor='lm', color=col, bold=bool(self.unread.get(r['id'])))
+                if self.unread.get(r['id']):
+                    bx = x1 - 30
+                    gfx.round_rect(img, (bx, yy + 4, bx + 20, yy + rh - 6), 7, fill=(200, 50, 40, 255))
+                    ui.text((bx + 10, yy + rh // 2 - 1), str(self.unread[r['id']]), 9, bold=True, anchor='mm',
+                            color=(255, 255, 255))
+                elif self.typing_t.get(r['id'], 0) > time.time() - 4:
+                    ui.text((x1 - 12, yy + rh // 2 - 1), '…', 12, anchor='rm', color=theme.MUTED)
+            elif kind == 'chan':
+                rm, ch = it
+                key = ('chan', rm.addr, ch)
+                ui.listrow((x0 + 6, yy, x1 - 6, yy + rh - 2), ('chan', rm.addr, ch), selected=self.cur == key, data=key)
+                ui.text((x0 + 20, yy + rh // 2 - 1), '#', 12, bold=True, anchor='mm', color=(60, 100, 160))
+                ui.text((x0 + 32, yy + rh // 2 - 1), '%s  (%s)' % (ch, rm.info.get('name') or rm.addr), 11, anchor='lm')
+            yy += hgt
+        ui.rect((x0, list_bot, x1 - 1, y1), fill=(232, 239, 247))
+        ui.button((x0 + 8, list_bot + 8, x0 + 108, y1 - 8), '+ Add Buddy', 'goadd')
+        on = sum(1 for r in rooms if r['state'] == 'online')
+        ui.button((x0 + 114, list_bot + 8, x1 - 8, y1 - 8), 'Rooms %d/%d' % (on, len(rooms)), 'gorooms')
+
+    def _dot(self, ui, cx, cy, status, r):
+        col = DOT.get(status, DOT['offline'])
+        ui.d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=col + (255,), outline=(60, 70, 80, 255))
+        if r >= 5:
+            ui.d.ellipse((cx - r * 0.5, cy - r * 0.6, cx - r * 0.05, cy - r * 0.15), fill=(255, 255, 255, 170))
+
+    # Exploring Space -------------------------------------------------------------------------------
+    def draw_space(self, img, ui, box):
+        x0, y0, x1, y1 = box
+        ui.rect(box, fill=SPACE_BG)
+        if self.cur is None:
+            self.draw_home(img, ui, box)
+        elif isinstance(self.cur, tuple):
+            self.draw_channel(img, ui, box)
+        else:
+            self.draw_convo(img, ui, box)
+
+    def _header(self, img, ui, box, title, sub='', status=None):
+        x0, y0, x1, y1 = box
+        tint = self.shell.settings.tint if hasattr(self.shell.settings, 'tint') else (38, 150, 160)
+        img.alpha_composite(gfx.vgradient(x1 - x0, 52, ((0, gfx.mix(tint, (255, 255, 255), 0.92)),
+                                                        (1, gfx.mix(tint, (255, 255, 255), 0.80)))), (x0, y0))
+        ui.hline(x0, x1, y0 + 52, (205, 214, 226))
+        tx = x0 + 16
+        if status:
+            self._dot(ui, x0 + 22, y0 + 26, status, 8)
+            tx = x0 + 38
+        ui.text((tx, y0 + 18), title, 15, bold=True, anchor='lm', color=(20, 45, 85))
+        if sub:
+            ui.text((tx, y0 + 38), sub, 10, anchor='lm', color=theme.MUTED)
+        return y0 + 53
+
+    def draw_home(self, img, ui, box):
+        x0, y0, x1, y1 = box
+        n = self.n
+        y = self._header(img, ui, box, 'Pikes Home', 'You are %s · Pike ID %s' % (n.name, n.id))
+        x = x0 + 20
+        cw = x1 - x0 - 40
+        y += 14
+        ui.groupbox((x - 6, y, x1 - 14, y + 106), 'Me')
+        ui.text((x + 6, y + 26), 'Name', 11, anchor='lm')
+        ui.textbox((x + 90, y + 16, x + 280, y + 38), 'name', self.name_box)
+        ui.text((x + 6, y + 52), 'Message', 11, anchor='lm')
+        ui.textbox((x + 90, y + 42, x1 - 30, y + 64), 'msg', self.msg_box, placeholder='<Type a personal message>')
+        st = n.cfg.get('status', 'online')
+        rx = x + 6
+        for k in ('online', 'away', 'busy', 'invisible'):
+            ui.radio((rx, y + 76), STATUS_LABEL[k], 'status', st == k, data=k)
+            rx += gfx.text_width(gfx.font(12), STATUS_LABEL[k]) + 34
+        y += 120
+
+        ui.groupbox((x - 6, y, x1 - 14, y + 92), 'Add a buddy')
+        ui.wrap((x + 6, y + 18), 'Their Pike ID (like ABCD-EFGH-IJKL-MNOP), or the address of a computer running Pikes '
+                                 '(a LAN or tailnet IP).', cw - 20, 10, color=theme.MUTED)
+        ui.textbox((x + 6, y + 56, x1 - 120, y + 80), 'add', self.add_box, placeholder='Pike ID or address')
+        ui.button((x1 - 110, y + 56, x1 - 24, y + 80), 'Add', 'add', default=True)
+        y += 106
+
+        ui.groupbox((x - 6, y, x1 - 14, y1 - 12), 'Pikes Rooms')
+        yy = y + 20
+        rows = n.room_rows()
+        if not rows:
+            ui.wrap((x + 6, yy), 'No Rooms yet. Rooms help people reach you from anywhere; anyone can host one. '
+                                 'You can still talk to people on your network or tailnet without one.',
+                    cw - 20, 10, color=theme.MUTED)
+            yy += 34
+        for r in rows[:4]:
+            col = DOT['online'] if r['state'] == 'online' else (DOT['busy'] if r['state'] in ('error', 'refused')
+                                                                 else DOT['away'])
+            ui.d.ellipse((x + 6, yy + 4, x + 14, yy + 12), fill=col + (255,))
+            label = '%s  (%s) – %s' % (r['name'], r['addr'], r['state'] + (': ' + r['error'] if r['error'] and
+                                                                          r['state'] != 'online' else ''))
+            ui.text((x + 20, yy + 8), label[:90], 11, anchor='lm')
+            ui.link((x1 - 70, yy + 1), 'Remove', ('rmroom', r['addr']), 10)
+            yy += 20
+        yy += 4
+        right = x1 - 24
+        ui.textbox((x + 6, yy, right - 200, yy + 24), 'room', self.room_box, placeholder='host:port#ROOMID')
+        ui.textbox((right - 194, yy, right - 94, yy + 24), 'roompw', self.room_pw, placeholder='password', password=True)
+        ui.button((right - 88, yy, right, yy + 24), 'Join Room', 'addroom')
+        yy += 32
+        bw = (right - x - 6 - 110 - 18) // 3
+        ui.textbox((x + 6, yy, x + 110, yy + 24), 'chan', self.chan_box)
+        bx = x + 116
+        ui.button((bx, yy, bx + bw, yy + 24), 'Open Channel', 'joinchan', enabled=any(r.online for r in n.rooms.values()))
+        hosting = _S.hosted is not None
+        ui.button((bx + bw + 6, yy, bx + 2 * bw + 6, yy + 24), 'Stop Hosting' if hosting else 'Host a Room', 'host')
+        ui.button((bx + 2 * bw + 12, yy, right, yy + 24), 'Phone Link', 'phone')
+        if hosting:
+            yy += 30
+            addrs = ['%s:%d' % (a.rsplit(':', 1)[0], _S.hosted.port) for a in n.my_addrs()[:2]]
+            ui.text((x + 6, yy + 6), 'Your Room is open: %s#%s' % (' or '.join(addrs) or 'this computer',
+                                                                   _S.hosted.id), 10, anchor='lm', color=(30, 100, 40))
+        if _S.gateway is not None:
+            yy += 22
+            ui.text((x + 6, yy + 6), 'Phone link: %s  code %s' % (_S.gateway.urls()[0], _S.gateway.code), 10,
+                    anchor='lm', color=(30, 70, 140))
+
+    def draw_convo(self, img, ui, box):
+        x0, y0, x1, y1 = box
+        n, pid = self.n, self.cur
+        st, msg, via = n.presence(pid)
+        grp = is_group(pid)
+        sub = '%s%s' % (STATUS_LABEL.get(st, 'Offline') if st != 'offline' else 'Offline – messages wait until they are back',
+                        (' · "%s"' % msg) if msg else '')
+        if grp:
+            sub = 'Group chat with ' + (msg or 'nobody yet')
+        top = self._header(img, ui, box, n.display_name(pid), sub, st)
+        inp_h = 64
+        area = (x0, top, x1, y1 - inp_h)
+        # messages, laid out from the bottom up
+        entries = n.history(pid, 300)
+        bw = int((x1 - x0) * 0.68)
+        laid = []
+        for e in entries:
+            if e['dir'] == 'sys':
+                laid.append((e, None, 22))
+            else:
+                lines = _wrap_lines(e['text'], bw - 20, 12)
+                laid.append((e, lines, 18 * len(lines) + 30))
+        total = sum(h for _, _, h in laid) + 10
+        view_h = area[3] - area[1]
+        self.max_scroll = max(0, total - view_h)
+        self.scroll = max(0, min(self.scroll, self.max_scroll))
+        y = area[3] - total + self.scroll
+        if total < view_h:
+            y = area[1] + 6
+        clip = Image.new('RGBA', (x1 - x0, view_h), SPACE_BG + (255,))
+        cd = ImageDraw.Draw(clip)
+        oy = area[1]
+        for e, lines, hgt in laid:
+            if y + hgt >= area[1] and y <= area[3]:
+                ly = y - oy
+                when = time.strftime('%H:%M', time.localtime(e.get('ts', 0)))
+                if e['dir'] == 'sys':
+                    cd.text(((x1 - x0) // 2, ly + 11), '%s  %s' % (e['text'], when), font=gfx.font(10),
+                            fill=(120, 130, 140, 255), anchor='mm')
+                else:
+                    mine = e['dir'] == 'out'
+                    wmax = max(gfx.text_width(gfx.font(12), l) for l in lines) + 20
+                    wmax = max(wmax, 90)
+                    bx0 = (x1 - x0) - 16 - wmax if mine else 16
+                    bub = (bx0, ly + 16, bx0 + wmax, ly + hgt - 4)
+                    fill = (219, 234, 252, 255) if mine else (244, 246, 249, 255)
+                    edge = (150, 185, 225, 255) if mine else (205, 212, 222, 255)
+                    gfx.round_rect(clip, bub, 9, fill=fill, outline=edge)
+                    who = n.name if mine else n.display_name(e.get('from') or pid)
+                    cd.text((bx0 + 4, ly + 8), who, font=gfx.font(10, True),
+                            fill=(29, 79, 156, 255) if mine else (176, 34, 42, 255), anchor='lm')
+                    stamp = when + (MARK.get(e.get('state'), '') if mine else '')
+                    cd.text((bx0 + wmax - 4, ly + 8), stamp, font=gfx.font_for(stamp, 9, False, 'sans'),
+                            fill=(150, 160, 170, 255), anchor='rm')
+                    for i, l in enumerate(lines):
+                        cd.text((bx0 + 10, ly + 26 + i * 18), l, font=gfx.font_for(l, 12, False, 'sans'),
+                                fill=(15, 20, 25, 255), anchor='lm')
+            y += hgt
+        img.alpha_composite(clip, (x0, area[1]))
+        if self.max_scroll:
+            pos = self.max_scroll - self.scroll
+            ui.scrollbar((x1 - 12, area[1], x1, area[3]), 'convscroll', pos, view_h, total)
+        if self.typing_t.get(pid, 0) > time.time() - 4:
+            ui.text((x0 + 16, area[3] - 10), '%s is typing a message...' % n.display_name(pid), 10, anchor='lm',
+                    color=theme.MUTED)
+        # input strip
+        ib = (x0, y1 - inp_h, x1, y1)
+        img.alpha_composite(gfx.vgradient(x1 - x0, inp_h, ((0, (240, 245, 251)), (1, (226, 234, 244)))), (x0, ib[1]))
+        ui.hline(x0, x1, ib[1], (205, 214, 226))
+        ui.textbox((x0 + 12, ib[1] + 14, x1 - 190, ib[1] + 44), 'entry', self.entry, placeholder='Type a message, Enter to send')
+        if grp:
+            ui.button((x1 - 182, ib[1] + 14, x1 - 112, ib[1] + 44), '☎ Call', 'call', enabled=n.active_call() is None)
+        else:
+            ui.button((x1 - 182, ib[1] + 14, x1 - 112, ib[1] + 44), 'Nudge', 'nudge')
+        ui.button((x1 - 106, ib[1] + 14, x1 - 12, ib[1] + 44), 'Send', 'send', default=True)
+
+    def draw_channel(self, img, ui, box):
+        x0, y0, x1, y1 = box
+        _k, raddr, ch = self.cur
+        rm = self.n.rooms.get(raddr)
+        top = self._header(img, ui, box, ch, 'on %s · the Room host can read channels (not end-to-end encrypted)'
+                           % ((rm.info.get('name') if rm else None) or raddr))
+        inp_h = 56
+        msgs = list(rm.chans.get(ch, [])) if rm else []
+        lines = []
+        for m in msgs:
+            if m.get('kind') == 'say':
+                who = '<%s> ' % (m.get('name') or m.get('from'))
+                wl = _wrap_lines(m.get('text', ''), x1 - x0 - 40 - gfx.text_width(gfx.font(12, True), who))
+                lines.append((who, wl[0], m.get('from') == self.n.id))
+                for l in wl[1:]:
+                    lines.append(('', l, False))
+            else:
+                lines.append(('', '* %s %s' % (m.get('name'), 'joined' if m.get('kind') == 'join' else 'left'), None))
+        view = (y1 - inp_h) - top - 8
+        per = view // 18
+        self.max_scroll = max(0, len(lines) - per)
+        self.scroll = max(0, min(self.scroll, self.max_scroll))
+        show = lines[max(0, len(lines) - per - self.scroll): len(lines) - self.scroll]
+        y = top + 8
+        for who, text, mine in show:
+            x = x0 + 16
+            if who:
+                ui.text((x, y + 8), who, 12, bold=True, anchor='lm', color=(29, 79, 156) if mine else (176, 34, 42))
+                x += gfx.text_width(gfx.font(12, True), who)
+            ui.text((x, y + 8), text, 12 if mine is not None else 10, anchor='lm',
+                    color=(15, 20, 25) if mine is not None else theme.MUTED)
+            y += 18
+        ib = y1 - inp_h
+        ui.rect((x0, ib, x1, y1), fill=(236, 242, 249))
+        ui.textbox((x0 + 12, ib + 14, x1 - 190, ib + 42), 'entry', self.entry, placeholder='Say something in ' + ch)
+        ui.button((x1 - 182, ib + 14, x1 - 112, ib + 42), 'Leave', 'leavechan')
+        ui.button((x1 - 106, ib + 14, x1 - 12, ib + 42), 'Send', 'send', default=True)
+
+    # Overview + Metadata -------------------------------------------------------------------------
+    def draw_side(self, img, ui, box):
+        x0, y0, x1, y1 = box
+        if hasattr(self, 'side_bg'):
+            self.side_bg(img, ui, box)
+        else:
+            ui.rect(box, fill=(244, 247, 251))
+        n = self.n
+        ui.text((x0 + 10, y0 + 12), 'OVERVIEW', 11, bold=True, color=(30, 57, 91), anchor='lm')
+        x = x0 + 14
+        y = y0 + 30
+        if isinstance(self.cur, str) and is_group(self.cur):
+            self.draw_group_side(img, ui, box, x, y)
+        elif isinstance(self.cur, str):
+            pid = self.cur
+            st, msg, via = n.presence(pid)
+            name = n.display_name(pid)
+            # avatar: initials on a glass tile in their status colour
+            col = DOT.get(st, DOT['offline'])
+            tile = (x, y, x + 64, y + 64)
+            gfx.round_rect(img, tile, 10, fill=gfx.vgradient(64, 64, ((0, gfx.mix(col, (255, 255, 255), 0.45)), (1, col))))
+            gfx.round_rect(img, tile, 10, outline=(60, 70, 80, 255))
+            ini = ''.join(p[0] for p in name.split()[:2]).upper() or '?'
+            ui.text((x + 32, y + 32), ini[:2], 22, bold=True, anchor='mm', color=(255, 255, 255))
+            ui.text((x + 76, y + 14), name[:18], 13, bold=True, anchor='lm', color=(20, 40, 70))
+            ui.text((x + 76, y + 34), STATUS_LABEL.get(st, st), 11, anchor='lm', color=col)
+            ui.text((x + 76, y + 52), VIA.get(via, via)[:26], 9, anchor='lm', color=theme.MUTED)
+            y += 76
+            if msg:
+                y = ui.wrap((x, y), '"%s"' % msg, x1 - x - 14, 10, color=(70, 80, 95)) + 4
+            c = n.active_call()
+            ui.button((x, y, x + 102, y + 26), '☎ Call', 'call', enabled=c is None and st != 'offline')
+            ui.button((x + 108, y, x1 - 14, y + 26), 'Nudge', 'nudge', enabled=st != 'offline')
+            y += 32
+            if pid in n.buddies:
+                ui.button((x, y, x1 - 14, y + 24), '+ Start a group with %s' % name[:12], 'newgroup', size=11)
+                y += 30
+            if self.renaming is not None:
+                ui.textbox((x, y, x1 - 74, y + 24), 'renamebox', self.renaming)
+                ui.button((x1 - 68, y, x1 - 14, y + 24), 'Save', 'renamesave', size=11, default=True)
+            elif pid in n.buddies:
+                ui.button((x, y, x + 102, y + 24), 'Rename', 'rename', size=11)
+                ui.button((x + 108, y, x1 - 14, y + 24), 'Remove', 'remove', size=11)
+            else:
+                ui.button((x, y, x1 - 14, y + 24), '+ Add to my buddies', 'addthis', size=11)
+            y += 34
+            ui.hline(x0 + 8, x1 - 8, y, (205, 214, 226))
+            ui.text((x0 + 10, y + 14), 'METADATA', 11, bold=True, color=(30, 57, 91), anchor='lm')
+            y += 30
+            b = n.buddies.get(pid) or {}
+            hist = n.history(pid, 100000)
+            rows = [('Pike ID', pid), ('Group', b.get('group') or ('Nearby' if pid in n.nearby else 'Stranger')),
+                    ('Messages', str(sum(1 for e in hist if e['dir'] != 'sys'))),
+                    ('Last address', b.get('last_addr') or (n.nearby.get(pid) or {}).get('addr') or '–'),
+                    ('Encrypted', 'end-to-end' if n.pub_of(pid) else 'once connected')]
+            if b.get('added'):
+                rows.append(('Added', time.strftime('%Y-%m-%d', time.localtime(b['added']))))
+            for k, v in rows:
+                ui.text((x, y), k, 10, color=theme.MUTED)
+                ui.text((x, y + 14), str(v)[:30], 11, color=(20, 30, 40))
+                y += 34
+            ui.link((x, y), 'Copy Pike ID', 'copyid', 10)
+        elif isinstance(self.cur, tuple):
+            rm = n.rooms.get(self.cur[1])
+            ui.wrap((x, y), 'Channel %s on %s.' % (self.cur[2], (rm.info.get('name') if rm else '') or self.cur[1]),
+                    x1 - x - 14, 11)
+        else:
+            ui.text((x, y), 'Your Pike ID', 10, color=theme.MUTED)
+            ui.text((x, y + 16), n.id, 14, bold=True, color=(20, 45, 85), kind='mono')
+            ui.link((x, y + 38), 'Copy it', 'copyme', 10)
+            y += 64
+            y = ui.wrap((x, y), 'Give your Pike ID to people so they can add you. People on your network or tailnet '
+                                'can also add you by address:', x1 - x - 14, 10, color=(70, 80, 95)) + 4
+            for a in n.my_addrs()[:4]:
+                ui.text((x, y), a, 10, kind='mono', color=(20, 30, 40))
+                y += 16
+            y += 10
+            ui.hline(x0 + 8, x1 - 8, y, (205, 214, 226))
+            ui.text((x0 + 10, y + 14), 'METADATA', 11, bold=True, color=(30, 57, 91), anchor='lm')
+            y += 30
+            rows = [('Node port', str(n.port)), ('LAN discovery', 'on' if n.lan and n.lan.running else 'off'),
+                    ('Tailscale', ', '.join((n.ts or {}).get('self', [])) or 'not found'),
+                    ('Buddies', str(len(n.buddies))), ('Profile', 'home/.neptune/pikes')]
+            for k, v in rows:
+                ui.text((x, y), k, 10, color=theme.MUTED)
+                ui.text((x, y + 14), v[:30], 11, color=(20, 30, 40))
+                y += 34
+
+    def draw_group_side(self, img, ui, box, x, y):
+        x0, y0, x1, y1 = box
+        n, key = self.n, self.cur
+        g = n.group(key)
+        if not g:
+            ui.wrap((x, y), 'You are not in this group any more.', x1 - x - 14, 11, color=theme.MUTED)
+            return
+        row = next((r for r in n.group_rows() if r['id'] == key), {})
+        tile = (x, y, x + 64, y + 64)
+        gfx.round_rect(img, tile, 10, fill=gfx.vgradient(64, 64, ((0, (150, 190, 240)), (1, (40, 90, 170)))))
+        gfx.round_rect(img, tile, 10, outline=(60, 70, 80, 255))
+        ui.text((x + 32, y + 32), str(len(g['members'])), 24, bold=True, anchor='mm', color=(255, 255, 255))
+        ui.text((x + 76, y + 14), g['name'][:18], 13, bold=True, anchor='lm', color=(20, 40, 70))
+        ui.text((x + 76, y + 34), 'Group chat', 11, anchor='lm', color=(40, 90, 170))
+        ui.text((x + 76, y + 52), row.get('msg', '')[:26], 9, anchor='lm', color=theme.MUTED)
+        y += 76
+        c = n.active_call()
+        mine = c is not None and getattr(c, 'gcid', None) and c.gid == key[2:]
+        ui.button((x, y, x1 - 14, y + 26), "☎ You're in the call" if mine else
+                  ('☎ Join the call' if row.get('call_live') else '☎ Group call'), 'call', enabled=c is None)
+        y += 32
+        if self.renaming is not None:
+            ui.textbox((x, y, x1 - 74, y + 24), 'renamebox', self.renaming)
+            ui.button((x1 - 68, y, x1 - 14, y + 24), 'Save', 'renamesave', size=11, default=True)
+        else:
+            ui.button((x, y, x + 102, y + 24), 'Rename', 'rename', size=11)
+            ui.button((x + 108, y, x1 - 14, y + 24), 'Leave', 'leavegroup', size=11)
+        y += 34
+        ui.hline(x0 + 8, x1 - 8, y, (205, 214, 226))
+        ui.text((x0 + 10, y + 14), 'MEMBERS', 11, bold=True, color=(30, 57, 91), anchor='lm')
+        y += 28
+        for p in g['members'][:12]:
+            st = n.cfg.get('status', 'online') if p == n.id else n.presence(p)[0]
+            self._dot(ui, x + 6, y + 8, st, 5)
+            ui.text((x + 18, y + 8), (n.name + ' (you)') if p == n.id else n.display_name(p)[:24], 11, anchor='lm',
+                    color=(20, 30, 40))
+            y += 20
+        extra = [b for b in n.buddies if b not in g['members']]
+        if extra:
+            y += 6
+            ui.text((x, y + 6), 'Add people:', 10, color=theme.MUTED, anchor='lm')
+            y += 18
+            for p in extra[:6]:
+                ui.listrow((x - 4, y, x1 - 14, y + 20), ('gadd', key, p), data=p)
+                ui.text((x + 4, y + 10), '+ ' + n.display_name(p)[:24], 11, anchor='lm', color=(29, 79, 156))
+                y += 22
+        y += 8
+        ui.hline(x0 + 8, x1 - 8, y, (205, 214, 226))
+        ui.text((x0 + 10, y + 14), 'METADATA', 11, bold=True, color=(30, 57, 91), anchor='lm')
+        y += 30
+        hist = n.history(key, 100000)
+        for k, v in (('Group ID', key[2:]), ('Messages', str(sum(1 for e in hist if e['dir'] != 'sys'))),
+                     ('Encrypted', 'end-to-end, to each member')):
+            ui.text((x, y), k, 10, color=theme.MUTED)
+            ui.text((x, y + 14), v[:30], 11, color=(20, 30, 40))
+            y += 34
+
+    # the call bar (where Code.Exe.Explore docks) ---------------------------------------------------
+    def draw_callbar(self, img, ui, box):
+        x0, y0, x1, y1 = box
+        c = self.n.active_call()
+        if c is None:
+            ended = [x for x in self._all_calls() if getattr(x, '_shown_end', 0) > time.time()]
+            c = ended[-1] if ended else None
+        img.alpha_composite(gfx.vgradient(x1 - x0, y1 - y0, ((0, (36, 80, 143)), (1, (11, 33, 71)))), (x0, y0))
+        if c is None:
+            return
+        name = self.n.display_name(c.pid)
+        ui.icon('pikes', (x0 + 14, y0 + 14), 36)
+        state = {'calling': 'Calling %s...' % name, 'ringing': '%s is calling you!' % name,
+                 'active': 'On a call with %s' % name, 'ended': 'Call ended (%s)' % c.reason}[c.state]
+        if getattr(c, 'gcid', None):
+            live = [self.n.display_name(p) for p in c.in_call()]
+            state = {'calling': 'Calling %s...' % name,
+                     'ringing': '%s started a group call in %s' % (self.n.display_name(c.by), name),
+                     'active': '%s: with %s' % (name, ', '.join(live)[:40] or 'waiting for people'),
+                     'ended': 'Group call ended'}[c.state]
+        ui.text((x0 + 60, y0 + 22), state, 13, bold=True, anchor='lm', color=(255, 255, 255))
+        sub = c.path
+        if c.audio and c.audio.error:
+            sub = c.audio.error
+        ui.text((x0 + 60, y0 + 42), sub, 10, anchor='lm', color=(170, 200, 235))
+        if c.state == 'active':
+            d = int(c.duration)
+            room = x1 - 230                     # where the buttons start
+            if room > x0 + 410:
+                ui.text((x0 + 380, y0 + 32), '%d:%02d' % (d // 60, d % 60), 20, anchor='mm', color=(255, 255, 255))
+            if room > x0 + 630:                 # meters only when they fit
+                for i, (lv, lab) in enumerate(((c.audio.mic_level if c.audio else 0, 'mic'),
+                                               (c.audio.spk_level if c.audio else 0, 'spk'))):
+                    yy = y0 + 22 + i * 18
+                    ui.text((x0 + 440, yy), lab, 9, anchor='lm', color=(170, 200, 235))
+                    ui.rect((x0 + 466, yy - 4, x0 + 616, yy + 4), outline=(80, 120, 180))
+                    fill = int(148 * max(0.0, min(1.0, lv or 0)))
+                    if fill >= 2:               # a 0-wide box makes PIL raise (x1 < x0)
+                        ui.rect((x0 + 467, yy - 3, x0 + 467 + fill, yy + 3), fill=(110, 210, 110))
+            ui.button((x1 - 220, y0 + 18, x1 - 120, y0 + 46), 'Unmute' if c.audio and c.audio.muted else 'Mute', 'mute')
+            ui.button((x1 - 110, y0 + 18, x1 - 14, y0 + 46), 'Hang Up', 'hangup')
+        elif c.state == 'ringing':
+            ui.button((x1 - 220, y0 + 18, x1 - 120, y0 + 46), 'Answer', 'answer', default=True)
+            ui.button((x1 - 110, y0 + 18, x1 - 14, y0 + 46), 'Decline', 'decline')
+        elif c.state == 'calling':
+            ui.button((x1 - 110, y0 + 18, x1 - 14, y0 + 46), 'Hang Up', 'hangup')
+
+    # -- input ---------------------------------------------------------------------------------------
+    def on_wheel(self, dy, x, y):
+        g = self.geometry()
+        if gfx.in_rect(x, y, g['tree']):
+            self.tree_scroll = max(0, self.tree_scroll - dy * 24)
+        elif gfx.in_rect(x, y, g['space']):
+            self.scroll = max(0, min(self.max_scroll, self.scroll + dy * (40 if isinstance(self.cur, str) else 3)))
+        self.invalidate()
+
+    def on_text(self, cid, state):
+        if cid == 'entry' and isinstance(self.cur, str) and time.time() - self.sent_typing > 3:
+            self.sent_typing = time.time()
+            self.n.typing(self.cur)
+
+    def on_command(self, cid, data):
+        n = self.n
+        if n is None:
+            return
+        if isinstance(cid, tuple):
+            if cid[0] == 'buddy':
+                self.go(cid[1])
+            elif cid[0] == 'gadd':
+                n.add_to_group(cid[1], [cid[2]])
+            elif cid[0] == 'chan':
+                self.go(('chan', cid[1], cid[2]))
+            elif cid[0] == 'rmroom':
+                if _S.hosted is not None and cid[1].endswith(':%d' % _S.hosted.port) and cid[1].startswith('127.'):
+                    return self.flash('Stop hosting to remove your own Room.')
+                n.remove_room(cid[1])
+            return
+        if cid == 'convscroll':
+            self.scroll = self.max_scroll - int(data)
+        elif cid == 'me' or cid == 'home':
+            self.go(None)
+        elif cid == 'back':
+            if self.back_stack:
+                self.go(self.back_stack.pop(), push=False)
+        elif cid == 'addr' and data == 'enter':
+            t = self.addr['text'].strip()
+            if t.lower().startswith('pikes://'):
+                t = t[8:]
+            if t in ('', 'home'):
+                self.go(None)
+            else:
+                from pikes.ids import norm_id
+                pid = norm_id(t)
+                if pid:
+                    self.go(pid)
+                else:
+                    self.flash('That is not a Pike ID.')
+        elif cid == 'search' and data == 'enter':
+            rows = [r for r in n.buddy_rows() if self.search['text'].lower() in r['name'].lower()]
+            if rows:
+                self.go(rows[0]['id'])
+        elif cid in ('send',) or (cid == 'entry' and data == 'enter'):
+            t = self.entry['text'].strip()
+            if not t:
+                return
+            if isinstance(self.cur, tuple):
+                rm = n.rooms.get(self.cur[1])
+                if rm and rm.say(self.cur[2], t):
+                    self.entry['text'], self.entry['cur'] = '', 0
+                else:
+                    self.flash('The Room is not connected.')
+            elif isinstance(self.cur, str):
+                n.send_text(self.cur, t)
+                self.entry['text'], self.entry['cur'] = '', 0
+                self.scroll = 0
+            self.ui.focus = 'entry'
+        elif cid == 'nudge':
+            if n.nudge(self.cur):
+                self._shake()
+            else:
+                self.flash('They need to be online to get a nudge.')
+        elif cid == 'call':
+            def go():
+                try:
+                    n.call(self.cur)
+                except ValueError as e:
+                    self.flash(str(e))
+            threading.Thread(target=go, daemon=True).start()
+        elif cid == 'answer':
+            c = n.active_call()
+            if c:
+                n.answer(c.cid)
+        elif cid == 'decline':
+            c = n.active_call()
+            if c:
+                n.decline(c.cid)
+        elif cid == 'hangup':
+            c = n.active_call()
+            if c:
+                n.hangup(c.cid)
+        elif cid == 'mute':
+            c = n.active_call()
+            if c:
+                n.mute(c.cid)
+        elif cid == 'status':
+            n.set_status(data)
+        elif cid == 'msg' and data == 'enter':
+            n.set_status(msg=self.msg_box['text'])
+            self.flash('Personal message saved.')
+        elif cid == 'name' and data == 'enter':
+            if self.name_box['text'].strip():
+                n.set_status(name=self.name_box['text'])
+                self.flash('Name saved.')
+        elif cid in ('add', 'goadd'):
+            if cid == 'goadd':
+                self.go(None)
+                self.ui.focus = 'add'
+                return
+            who = self.add_box['text'].strip()
+            if not who:
+                return
+            self.flash('Looking for %s...' % who)
+
+            def go():
+                try:
+                    pid = n.add_buddy(who)
+                    self.add_box['text'] = ''
+                    self.go(pid)
+                except ValueError as e:
+                    self.flash(str(e))
+                self.invalidate()
+            threading.Thread(target=go, daemon=True).start()
+        elif cid == 'addthis':
+            n.add_buddy(self.cur)
+        elif cid == 'remove':
+            pid = self.cur
+            neptune.message(self.shell, 'Pikes', 'Remove %s from your buddies?' % n.display_name(pid), 'warning',
+                            buttons=('Remove', 'Cancel'),
+                            callback=lambda b: b == 'Remove' and (n.remove_buddy(pid), self.go(None)),
+                            parent=self.win)
+        elif cid == 'newgroup':
+            try:
+                self.go(n.create_group('', [self.cur]))
+                self.flash('Group made. Add more people on the right.')
+            except ValueError as e:
+                self.flash(str(e))
+        elif cid == 'leavegroup':
+            key = self.cur
+            neptune.message(self.shell, 'Pikes', 'Leave "%s"?' % n.display_name(key), 'warning',
+                            buttons=('Leave', 'Cancel'),
+                            callback=lambda b: b == 'Leave' and (n.leave_group(key), self.go(None)),
+                            parent=self.win)
+        elif cid == 'rename':
+            name = n.display_name(self.cur)
+            self.renaming = {'text': name, 'cur': len(name)}
+            self.ui.focus = 'renamebox'
+        elif cid == 'renamesave' or (cid == 'renamebox' and data == 'enter'):
+            if self.renaming is not None and isinstance(self.cur, str) and is_group(self.cur):
+                n.rename_group(self.cur, self.renaming['text'])
+            elif self.renaming is not None and isinstance(self.cur, str):
+                n.set_buddy(self.cur, alias=self.renaming['text'].strip() or None)
+            self.renaming = None
+        elif cid == 'gorooms':
+            self.go(None)
+            self.ui.focus = 'room'
+        elif cid in ('addroom', 'room', 'roompw') and (cid == 'addroom' or data == 'enter'):
+            try:
+                n.add_room(self.room_box['text'].strip(), self.room_pw['text'])
+                self.room_box['text'] = self.room_pw['text'] = ''
+            except ValueError as e:
+                self.flash(str(e))
+        elif cid == 'joinchan' or (cid == 'chan' and data == 'enter'):
+            rooms = [r for r in n.rooms.values() if r.online]
+            if not rooms:
+                return self.flash('Join a Room first.')
+            ch = '#' + self.chan_box['text'].strip().lstrip('#').lower()
+            rooms[0].join(ch)
+            self.go(('chan', rooms[0].addr, ch))
+        elif cid == 'leavechan':
+            rm = n.rooms.get(self.cur[1])
+            if rm:
+                rm.part(self.cur[2])
+            self.go(None)
+        elif cid == 'host':
+            self.toggle_host()
+        elif cid == 'phone':
+            self.phone()
+        elif cid in ('copyid', 'copyme'):
+            text = self.cur if cid == 'copyid' else n.id
+            self.shell.clipboard = text
+            self.flash('Copied %s' % text)
+
+    def toggle_host(self):
+        n = self.n
+        if _S.hosted is not None:
+            port = _S.hosted.port
+            _S.hosted.stop()
+            _S.hosted = None
+            n.remove_room('127.0.0.1:%d' % port)
+            self.flash('Your Room is closed.')
+            return
+        from pikes.room import Room
+        try:
+            _S.hosted = Room(os.path.join(n.dir, 'room'), "%s's Room" % n.name, 'Hosted on COS', '',
+                             log=lambda s: None).start()
+        except OSError as e:
+            return self.flash('Could not open port 14116: %s' % e)
+        n.add_room('127.0.0.1:%d#%s' % (_S.hosted.port, _S.hosted.id))
+        self.flash('Your Room is open. Share the address shown below.')
+
+    def phone(self):
+        if _S.gateway is None:
+            from pikes.gateway import Gateway
+            try:
+                _S.gateway = Gateway(self.n).start()
+            except OSError as e:
+                return self.flash('Phone link: %s' % e)
+        g = _S.gateway
+        neptune.message(self.shell, 'Pikes Phone Link',
+                        'On your phone, open Pikes in COS Aurora Mobile (or any browser) at\n\n%s\n\nPairing code: %s'
+                        % ('\n'.join(g.urls()[:3]), g.code), 'info', parent=self.win)
+
+    def context_menu(self, x, y):
+        h = self.ui.hit(x, y)
+        if h and isinstance(h[0], tuple) and h[0][0] == 'buddy' and is_group(h[0][1]):
+            key, n = h[0][1], self.n
+            return [{'label': 'Open Group Chat', 'action': lambda: self.go(key)},
+                    {'label': 'Group Call', 'action': lambda: threading.Thread(target=lambda: n.call(key), daemon=True).start()},
+                    {'label': 'Leave Group', 'action': lambda: n.leave_group(key)}]
+        if h and isinstance(h[0], tuple) and h[0][0] == 'buddy':
+            pid = h[0][1]
+            n = self.n
+            items = [{'label': 'Send a Message', 'action': lambda: self.go(pid)},
+                     {'label': 'Call', 'action': lambda: threading.Thread(target=lambda: n.call(pid), daemon=True).start()},
+                     {'label': 'Nudge', 'action': lambda: n.nudge(pid)}]
+            if pid in n.buddies:
+                items.append({'label': 'Remove from Buddies', 'action': lambda: n.remove_buddy(pid)})
+            else:
+                items.append({'label': 'Add to Buddies', 'action': lambda: n.add_buddy(pid)})
+            return items
+        return None

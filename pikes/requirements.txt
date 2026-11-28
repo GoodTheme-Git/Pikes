@@ -1,0 +1,4 @@
+pynacl>=1.5
+numpy>=1.21
+# optional, for calls on Windows/macOS (Linux uses PulseAudio/PipeWire or ALSA tools):
+# sounddevice>=0.4
